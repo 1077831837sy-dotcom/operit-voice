@@ -3,9 +3,13 @@
 // 用法：
 //   node voice/voice.mjs "我在呢，你讲，我听得见。"
 //   node voice/voice.mjs "早点睡" <chat_id>
+//   node voice/voice.mjs --probe
 // 作为模块：
 //   import { maybeVoice } from './voice/voice.mjs';
 //   await maybeVoice(replyText, { chatId, force: true });
+//
+// v2：TTS_BASE 支持多个地址，逗号分隔。连不上就换下一个，记住能用的那个。
+//     只要有一个地址走的是 Tailscale / 公网穿透，手机和电脑不用在同一个 WiFi 下。
 
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
@@ -16,20 +20,40 @@ const need = (k) => {
   return v;
 };
 
+const listBases = () =>
+  String(process.env.TTS_BASE || 'http://127.0.0.1:9880')
+    .split(/[,;\s]+/)
+    .filter(Boolean)
+    .map((s) => s.replace(/\/+$/, ''));
+
 const CFG = {
   tgToken: () => need('TG_TOKEN'),
-  ttsBase: (process.env.TTS_BASE || 'http://127.0.0.1:9880').replace(/\/+$/, ''),
+  get ttsBases() { return listBases(); },
+  get ttsBase() { return listBases()[0]; },
   refAudio: () => need('TTS_REF_AUDIO'),      // 参考音频路径，服务器的绝对路径
   promptText: () => need('TTS_PROMPT_TEXT'),  // 参考音频里说的那句原话
   textLang: process.env.TTS_TEXT_LANG || 'yue',
   promptLang: process.env.TTS_PROMPT_LANG || 'yue',
   splitMethod: process.env.TTS_SPLIT || 'cut5',
   timeoutMs: Number(process.env.TTS_TIMEOUT_MS || 200000),
+  probeMs: Number(process.env.TTS_PROBE_MS || 5000),
+  attempts: Math.max(1, Number(process.env.TTS_ATTEMPTS || 2)),
+  tgAttempts: Math.max(1, Number(process.env.TG_ATTEMPTS || 3)),
   maxChars: Number(process.env.VOICE_MAX_CHARS || 60),
   ffmpeg: process.env.FFMPEG || 'ffmpeg',
 };
 
 let vseq = 0;
+let lastGoodBase = '';
+
+// 上一个能连上的地址排到前面，避免每次都从坏地址开始试
+function orderedBases() {
+  const all = CFG.ttsBases;
+  if (!lastGoodBase || !all.includes(lastGoodBase)) return all;
+  return [lastGoodBase, ...all.filter((b) => b !== lastGoodBase)];
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function runFfmpeg(args) {
   return new Promise((res, rej) => {
@@ -41,13 +65,31 @@ function runFfmpeg(args) {
   });
 }
 
-export async function probeTts() {
+export async function probeBase(base) {
   try {
-    await fetch(CFG.ttsBase + '/', { signal: AbortSignal.timeout(3000) });
+    await fetch(base + '/', { signal: AbortSignal.timeout(CFG.probeMs) });
     return true;
   } catch {
     return false;
   }
+}
+
+// 探活：按顺序试，第一个通的记下来。全都不通返回 false。
+export async function probeTts() {
+  for (const b of orderedBases()) {
+    if (await probeBase(b)) {
+      lastGoodBase = b;
+      return true;
+    }
+  }
+  return false;
+}
+
+// 探活所有地址，返回 [{ base, ok }]，排障用
+export async function probeAll() {
+  const out = [];
+  for (const b of CFG.ttsBases) out.push({ base: b, ok: await probeBase(b) });
+  return out;
 }
 
 export async function synthVoice(text) {
@@ -61,23 +103,47 @@ export async function synthVoice(text) {
     media_type: 'wav',
     streaming_mode: 'false',
   });
-  const r = await fetch(CFG.ttsBase + '/tts?' + q.toString(), { signal: AbortSignal.timeout(CFG.timeoutMs) });
-  if (!r.ok) throw new Error('tts http ' + r.status + ' ' + (await r.text()).slice(0, 200));
-  return Buffer.from(await r.arrayBuffer());
+  const bases = orderedBases();
+  const errors = [];
+  for (let round = 0; round < CFG.attempts; round++) {
+    for (const base of bases) {
+      try {
+        const r = await fetch(base + '/tts?' + q.toString(), { signal: AbortSignal.timeout(CFG.timeoutMs) });
+        if (!r.ok) throw new Error('http ' + r.status + ' ' + (await r.text()).slice(0, 200));
+        const buf = Buffer.from(await r.arrayBuffer());
+        if (!buf.length) throw new Error('空音频');
+        lastGoodBase = base;
+        return buf;
+      } catch (e) {
+        errors.push(base + ' -> ' + (e.message || e));
+      }
+    }
+    if (round + 1 < CFG.attempts) await sleep(1200 * (round + 1));
+  }
+  throw new Error('tts 全部地址失败 ' + errors.join(' | ').slice(0, 400));
 }
 
 export async function sendVoiceNote(chatId, oggBuf) {
-  const fd = new FormData();
-  fd.append('chat_id', String(chatId));
-  fd.append('voice', new Blob([oggBuf], { type: 'audio/ogg' }), 'v.ogg');
-  const r = await fetch('https://api.telegram.org/bot' + CFG.tgToken() + '/sendVoice', {
-    method: 'POST',
-    body: fd,
-    signal: AbortSignal.timeout(40000),
-  });
-  const j = await r.json();
-  if (!j.ok) throw new Error('sendVoice ' + JSON.stringify(j).slice(0, 150));
-  return j;
+  let lastErr;
+  for (let i = 0; i < CFG.tgAttempts; i++) {
+    try {
+      const fd = new FormData();
+      fd.append('chat_id', String(chatId));
+      fd.append('voice', new Blob([oggBuf], { type: 'audio/ogg' }), 'v.ogg');
+      const r = await fetch('https://api.telegram.org/bot' + CFG.tgToken() + '/sendVoice', {
+        method: 'POST',
+        body: fd,
+        signal: AbortSignal.timeout(40000),
+      });
+      const j = await r.json();
+      if (!j.ok) throw new Error('sendVoice ' + JSON.stringify(j).slice(0, 150));
+      return j;
+    } catch (e) {
+      lastErr = e;
+      if (i + 1 < CFG.tgAttempts) await sleep(1500 * (i + 1));
+    }
+  }
+  throw lastErr;
 }
 
 // 截短：长回复只念开头到句号为止，60 字以内。念连串代码/纯英文没意义，直接跳过。
@@ -143,12 +209,23 @@ export async function maybeVoice(text, { chatId, force = false, bankDir = '' } =
 // 直接跑：node voice/voice.mjs "文本" [chat_id]
 const isMain = process.argv[1] && process.argv[1].endsWith('voice.mjs');
 if (isMain) {
-  const [text, chatId] = process.argv.slice(2);
-  if (!text) {
-    console.error('用法: node voice/voice.mjs "要说的话" [chat_id]');
-    process.exit(1);
+  const args = process.argv.slice(2);
+  if (args[0] === '--probe') {
+    probeAll()
+      .then((rows) => {
+        for (const r of rows) console.log((r.ok ? 'OK   ' : 'FAIL ') + r.base);
+        process.exit(rows.some((r) => r.ok) ? 0 : 2);
+      })
+      .catch((e) => { console.error('PROBE FAIL ' + (e.message || e)); process.exit(1); });
+  } else {
+    const [text, chatId] = args;
+    if (!text) {
+      console.error('用法: node voice/voice.mjs "要说的话" [chat_id]');
+      console.error('      node voice/voice.mjs --probe');
+      process.exit(1);
+    }
+    maybeVoice(text, { chatId, force: true })
+      .then((ok) => { console.log(ok ? 'VOICE OK' : 'VOICE SKIP（TTS 不通或文本不可念）'); process.exit(ok ? 0 : 2); })
+      .catch((e) => { console.error('VOICE FAIL ' + (e.message || e)); process.exit(1); });
   }
-  maybeVoice(text, { chatId, force: true })
-    .then((ok) => { console.log(ok ? 'VOICE OK' : 'VOICE SKIP（TTS 不通或文本不可念）'); process.exit(ok ? 0 : 2); })
-    .catch((e) => { console.error('VOICE FAIL ' + (e.message || e)); process.exit(1); });
 }

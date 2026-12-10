@@ -1,11 +1,12 @@
 {
   "name": "operit-voice",
-  "version": "0.1.0",
-  "description": "GPT-SoVITS 文字转 Telegram 语音条",
+  "version": "2.0.0",
+  "description": "GPT-SoVITS 文字转 Telegram 语音条，支持跨网络多地址回退",
   "type": "module",
   "main": "voice.mjs",
   "scripts": {
-    "say": "node --env-file=.env voice.mjs"
+    "say": "node --env-file=.env voice.mjs",
+    "probe": "node --env-file=.env voice.mjs --probe"
   },
   "engines": {
     "node": ">=18"
