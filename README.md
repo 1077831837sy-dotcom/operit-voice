@@ -10,6 +10,27 @@
 
 整条链路三步：合成 wav → 转 opus → 上传。Telegram 只认 ogg/opus，直接发 wav 会被当文件，不是语音条。
 
+## 环境要求
+
+- **Node 20.6+**。用到的 `fetch`、`FormData`、`Blob` 从 Node 18 起就有，但 `node --env-file=.env` 是 20.6 才加的。
+- Node 18 也能跑，只是别用 `npm run say`，改成手动把变量喂进去：
+
+```bash
+export $(grep -v '^#' .env | xargs) && node voice.mjs "我在呢"
+# 或者
+env $(grep -v '^#' .env | xargs) node voice.mjs "我在呢"
+```
+
+- **ffmpeg，且编进了 libopus**。检查一下：
+
+```bash
+ffmpeg -encoders 2>/dev/null | grep libopus
+```
+
+有输出才行。没有的话 Ubuntu 装 `ffmpeg`，macOS 用 `brew install ffmpeg`，Windows 用 gyan.dev 的 full build。装在非标准位置就把 `FFMPEG` 指到绝对路径。
+
+- 没有 npm 依赖，不用 `npm install`。
+
 ## 2.0 改了什么
 
 - `TTS_BASE` 支持**多个地址**，逗号分隔。前面的连不上就换后面的，成功后记住这个地址，下次先用它。
@@ -47,24 +68,28 @@ TTS_BASE=http://100.101.102.103:9880,http://127.0.0.1:9880
 
 ## 配置
 
-```bash
-TG_TOKEN=123456:ABC-your-bot-token
-TG_CHAT_ID=123456789              # 也可以命令行传
-TTS_BASE=http://100.x.x.x:9880,http://127.0.0.1:9880
-TTS_REF_AUDIO=/abs/path/ref.wav
-TTS_PROMPT_TEXT=参考音频里说的那句原话
-TTS_TEXT_LANG=yue                 # zh / yue / en / ja ...
-TTS_PROMPT_LANG=yue
-TTS_TIMEOUT_MS=200000             # 首次加载模型很慢，别用默认 30 秒
-VOICE_MAX_CHARS=60
-VOICE_ALWAYS=1                    # 不加就只在明确要求时出声
-FFMPEG=ffmpeg                     # 不在 PATH 里就写绝对路径
+必填：
 
-# 可选
-# TTS_PROBE_MS=5000
-# TTS_ATTEMPTS=2
-# TG_ATTEMPTS=3
-```
+- `TG_TOKEN` —— BotFather 给的 token
+- `TG_CHAT_ID` —— 发到哪个会话；也可以命令行传 / 调函数时传 `chatId`
+- `TTS_BASE` —— 一个或多个地址，逗号分隔，前面的不通自动换后面
+- `TTS_REF_AUDIO` —— 参考音频在 TTS 那台机器上的**绝对路径**
+- `TTS_PROMPT_TEXT` —— 参考音频里说的原话
+
+有默认值、按需改：
+
+- `TTS_TEXT_LANG` —— 合成文本的语言，默认 `yue`，可选 `zh` / `en` / `ja` / `ko`
+- `TTS_PROMPT_LANG` —— 参考音频的语言，要跟音频实际语言一致
+- `TTS_SPLIT` —— 切句方式，默认 `cut5`
+- `TTS_TIMEOUT_MS` —— 单次合成超时，默认 200000。首次加载模型能到一两分钟，别调小
+- `TTS_PROBE_MS` —— 探活超时，默认 5000，跨网络别设太小
+- `TTS_ATTEMPTS` —— 所有地址轮完算一轮，轮几轮，默认 2
+- `TG_ATTEMPTS` —— 发 Telegram 重试次数，默认 3
+- `VOICE_MAX_CHARS` —— 一句话最长念多少字，默认 60
+- `VOICE_ALWAYS` —— 设 `1` 就每条都念；不设则只在 `force` 时出声
+- `FFMPEG` —— ffmpeg 可执行文件，默认走 PATH
+
+`.env` 已经在 `.gitignore` 里，别提交。
 
 ## 跑
 
@@ -77,7 +102,7 @@ node --env-file=.env voice.mjs --probe
 # FAIL http://127.0.0.1:9880
 ```
 
-`--probe` 只探活不发消息，换网络、怀疑 TTS 挂了的时候先跑它。
+`--probe` 只探活不发消息，换网络、怀疑 TTS 挂了的时候先跑它。全 FAIL 退出码 2，直接跑文本失败退出码 1。
 
 ## 接进自己的代码
 
@@ -93,6 +118,15 @@ await maybeVoice(reply.replace(/#\s*voice\b/gi, ''), { chatId, force });
 ```
 
 导出的还有 `synthVoice(text)`（只拿 wav Buffer，自己决定发哪儿）、`sendVoiceNote(chatId, buf)`、`probeTts()`（任一地址通就 true）、`probeAll()`（逐地址结果）、`pickSpoken(text)`（截短成能念的一句）。
+
+`maybeVoice` 不抛错给调用方：TTS 不通就返回 `false`，聊天桥照常把文字发出去。
+
+## 临时文件和常驻
+
+- 合成过程中会在 `/tmp` 写两个临时文件：`tgv_<pid>_<序号>.wav` 和同名的 `.ogg`，发完在 `finally` 里删掉，异常路径也删。
+- 用 `bankDir` 兜底时会写 `/tmp/tgb_<pid>_<序号>.ogg`，同样发完即删。
+- 这个模块本身**不落任何状态文件**，跑完就干净。`.gitignore` 里的 `state.json` / `bridge.log` 是给调用它的桥预留的。
+- 它也不常驻：`voice.mjs` 是一个函数库加一个一次性命令，进程活到发完就退。要它随时能被叫起来，需要活着的是调用它的那个桥；桥跑在 Android 手机上怎么保活，见 [operit-telegram-bridge](https://github.com/1077831837sy-dotcom/operit-telegram-bridge) 的「长期跑」一节。
 
 ## 坑
 
